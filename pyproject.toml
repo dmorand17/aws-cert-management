@@ -1,0 +1,21 @@
+[project]
+name = "blue-green-manager"
+version = "0.1.0"
+description = "RES Blue/Green Certificate Management"
+requires-python = ">=3.13"
+dependencies = [
+    "boto3>=1.40.57",
+    "click>=8.3.0",
+    "cryptography>=46.0.3",
+    "requests>=2.32.5",
+]
+
+[project.scripts]
+res-blue-green = "blue_green_manager.cli:cli"
+res-certificates = "blue_green_manager.certificate_manager:cli"
+res-dns = "blue_green_manager.dns_manager:cli"
+res-auto-renewal = "blue_green_manager.auto_renewal:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

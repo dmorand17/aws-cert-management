@@ -1,0 +1,426 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Infrastructure reseources required for supporting a RES blue/green deployment pattern.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: RES Configuration
+        Parameters:
+          - RESBlueEnvironment
+          - RESGreenEnvironment
+      - Label:
+          default: Networking
+        Parameters:
+          - VPC
+          - ImageBuilderInfrastructureSubnet
+
+Parameters:
+  VPC:
+    Description: VPC where RES is deployed
+    Type: "AWS::EC2::VPC::Id"
+  RESBlueEnvironment:
+    Type: String
+    Description: Name of the RES Blue environment
+    Default: res-blue
+  RESGreenEnvironment:
+    Type: String
+    Description: Name of the RES Green environment
+    Default: res-green
+  ImageBuilderInfrastructureSubnet:
+    Type: AWS::EC2::Subnet::Id
+    Description: Choose a subnet for ec2 Image Builder Infrastructure
+  DomainName:
+    Type: String
+    Description: Base domain name for VDI certificates (e.g., res.example.com)
+    AllowedPattern: ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$
+    ConstraintDescription: Must be a valid domain name
+
+Resources:
+  InfrastructureConfigSecurityGroup:
+    Type: "AWS::EC2::SecurityGroup"
+    Properties:
+      GroupDescription: !Sub RES blue-green Image Builder Infrastructure Config SG
+      GroupName: !Sub res-blue-green-image-builder-infra-sg
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  InfrastructureConfigSGInboundSelfRule:
+    Type: "AWS::EC2::SecurityGroupIngress"
+    Properties:
+      IpProtocol: "-1"
+      GroupId: !Ref InfrastructureConfigSecurityGroup
+      Description: Allow outbound traffic to SG members
+      SourceSecurityGroupId: !Ref InfrastructureConfigSecurityGroup
+
+  RESEC2InstanceProfileRoleForImageBuilder:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/EC2InstanceProfileForImageBuilder
+      Policies:
+        - PolicyName: !Sub ${AWS::StackName}-RES-EnvironmentPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RESDynamoDBAccess
+                Effect: Allow
+                Action: "dynamodb:GetItem"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${RESBlueEnvironment}.cluster-settings"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${RESGreenEnvironment}.cluster-settings"
+                Condition:
+                  ForAllValues:StringLike:
+                    "dynamodb:LeadingKeys":
+                      - "global-settings.gpu_settings.*"
+                      - "global-settings.package_config.*"
+                      - "cluster-manager.host_modules.*"
+                      - "identity-provider.cognito.enable_native_user_login"
+              - Sid: RESS3Access
+                Effect: Allow
+                Action: "s3:GetObject"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${RESBlueEnvironment}-cluster-${AWS::Region}-${AWS::AccountId}/idea/vdc/res-ready-install-script-packages/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${RESGreenEnvironment}-cluster-${AWS::Region}-${AWS::AccountId}/idea/vdc/res-ready-install-script-packages/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::research-engineering-studio-${AWS::Region}/host_modules/*"
+              - Sid: GPUDriverAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - "arn:aws:s3:::dcv-license.us-east-1/*"
+                  - "arn:aws:s3:::ec2-linux-nvidia-drivers/*"
+                  - "arn:aws:s3:::ec2-linux-nvidia-drivers"
+                  - "arn:aws:s3:::nvidia-gaming/*"
+                  - "arn:aws:s3:::nvidia-gaming-drivers"
+                  - "arn:aws:s3:::nvidia-gaming-drivers/*"
+                  - "arn:aws:s3:::ec2-amd-linux-drivers/*"
+                  - "arn:aws:s3:::ec2-amd-linux-drivers"
+              # - Sid: SSMParameterForRES
+              #   Effect: Allow
+              #   Action:
+              #     - 'ssm:GetParameter*'
+              #     - 'ssm:PutParameter'
+              #   Resource:
+              #     - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/res/*'
+              # - Sid: AllowDescribeImages
+              #   Effect: Allow
+              #   Action:
+              #     - 'ec2:DescribeImages'
+              #   Resource: '*'
+      RoleName: !Sub "res-blue-green-EC2InstanceProfileForImageBuilder"
+
+  RESEC2InstanceProfileForImageBuilder:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref RESEC2InstanceProfileRoleForImageBuilder
+
+  RESInfrastructureConfig:
+    Type: AWS::ImageBuilder::InfrastructureConfiguration
+    Properties:
+      Name: !Sub "${AWS::StackName}-InfrastructureConfig"
+      InstanceProfileName: !Ref RESEC2InstanceProfileForImageBuilder
+      InstanceTypes:
+        - m5.large
+        - m5.xlarge
+        - m5.2xlarge
+      SecurityGroupIds:
+        - !Ref InfrastructureConfigSecurityGroup
+      SubnetId: !Ref ImageBuilderInfrastructureSubnet
+
+  # Lambda IAM Role for VDI Certificate Renewal
+  VDICertRenewalLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-vdi-cert-renewal-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: VDICertificateManagement
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - acm:DescribeCertificate
+                  - acm:ExportCertificate
+                  - acm:GetCertificate
+                Resource: !Sub arn:${AWS::Partition}:acm:${AWS::Region}:${AWS::AccountId}:certificate/*
+              - Effect: Allow
+                Action:
+                  - secretsmanager:UpdateSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource:
+                  - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${RESBlueEnvironment}-vdi-*
+                  - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${RESGreenEnvironment}-vdi-*
+
+  # Lambda Function for VDI Certificate Renewal
+  VDICertRenewalFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-vdi-cert-renewal
+      Description: Exports renewed ACM certificates and updates Secrets Manager for RES VDI
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt VDICertRenewalLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          DOMAIN_NAME: !Ref DomainName
+          BLUE_ENV_NAME: !Ref RESBlueEnvironment
+          GREEN_ENV_NAME: !Ref RESGreenEnvironment
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import secrets
+          import string
+          import boto3
+          from cryptography.hazmat.backends import default_backend
+          from cryptography.hazmat.primitives import serialization
+
+          # Environment variables
+          DOMAIN_NAME = os.environ['DOMAIN_NAME']
+          BLUE_ENV_NAME = os.environ['BLUE_ENV_NAME']
+          GREEN_ENV_NAME = os.environ['GREEN_ENV_NAME']
+
+          # AWS clients
+          acm_client = boto3.client('acm')
+          secrets_client = boto3.client('secretsmanager')
+
+
+          def generate_temporary_passphrase(length=32):
+              """Generate a secure temporary passphrase"""
+              alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
+              return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+          def decrypt_private_key(encrypted_key_bytes, passphrase):
+              """Decrypt a PEM-encrypted private key"""
+              private_key = serialization.load_pem_private_key(
+                  encrypted_key_bytes,
+                  password=passphrase.encode(),
+                  backend=default_backend()
+              )
+
+              # Serialize to unencrypted PEM
+              pem = private_key.private_bytes(
+                  encoding=serialization.Encoding.PEM,
+                  format=serialization.PrivateFormat.TraditionalOpenSSL,
+                  encryption_algorithm=serialization.NoEncryption()
+              )
+
+              return pem.decode()
+
+
+          def export_certificate(cert_arn):
+              """Export certificate from ACM"""
+              print(f"Exporting certificate: {cert_arn}")
+
+              passphrase = generate_temporary_passphrase()
+
+              response = acm_client.export_certificate(
+                  CertificateArn=cert_arn,
+                  Passphrase=passphrase.encode()
+              )
+
+              # Decrypt the private key
+              decrypted_key = decrypt_private_key(
+                  response['PrivateKey'].encode(),
+                  passphrase
+              )
+
+              return {
+                  'Certificate': response['Certificate'],
+                  'CertificateChain': response['CertificateChain'],
+                  'PrivateKey': decrypted_key
+              }
+
+
+          def update_secret(secret_name, secret_value):
+              """Update an existing secret in Secrets Manager"""
+              try:
+                  print(f"Updating secret: {secret_name}")
+                  secrets_client.put_secret_value(
+                      SecretId=secret_name,
+                      SecretString=secret_value
+                  )
+                  describe_response = secrets_client.describe_secret(SecretId=secret_name)
+                  print(f"Updated secret: {describe_response['ARN']}")
+                  return describe_response['ARN']
+              except secrets_client.exceptions.ResourceNotFoundException:
+                  error_msg = f"Secret {secret_name} not found. Secrets must be created during initial VDI certificate deployment."
+                  print(error_msg)
+                  raise Exception(error_msg)
+
+
+          def get_certificate_domain(cert_arn):
+              """Get domain name from certificate"""
+              response = acm_client.describe_certificate(CertificateArn=cert_arn)
+              return response['Certificate']['DomainName']
+
+
+          def determine_environment(domain):
+              """Determine which environment based on certificate domain"""
+              if domain.startswith('blue.'):
+                  return 'blue', BLUE_ENV_NAME
+              elif domain.startswith('green.'):
+                  return 'green', GREEN_ENV_NAME
+              else:
+                  return None, None
+
+
+          def update_secrets_for_certificate(cert_arn, env_name):
+              """Update Secrets Manager with certificate data"""
+              print(f"Processing certificate: {cert_arn}")
+              print(f"Environment: {env_name}")
+
+              # Export certificate
+              cert_data = export_certificate(cert_arn)
+
+              # Prepare tags
+              tags = [
+                  {'Key': 'res:EnvironmentName', 'Value': env_name},
+                  {'Key': 'res:ModuleName', 'Value': 'virtual-desktop-controller'},
+                  {'Key': 'ManagedBy', 'Value': 'VDI-Cert-Renewal-Lambda'}
+              ]
+
+              # Update private key secret (must already exist)
+              private_key_name = f"{env_name}-vdi-private-key"
+              private_key_arn = update_secret(
+                  private_key_name,
+                  cert_data['PrivateKey']
+              )
+
+              # Update certificate secret (must already exist)
+              full_certificate = cert_data['Certificate'] + '\n' + cert_data['CertificateChain']
+              certificate_name = f"{env_name}-vdi-certificate"
+              certificate_arn = update_secret(
+                  certificate_name,
+                  full_certificate
+              )
+
+              return {
+                  'PrivateKeySecretArn': private_key_arn,
+                  'CertificateSecretArn': certificate_arn
+              }
+
+
+          def lambda_handler(event, context):
+              """
+              Lambda handler triggered by ACM certificate events
+              """
+              print(f"Received event: {json.dumps(event)}")
+
+              try:
+                  # Extract certificate ARN from event
+                  cert_arn = event['resources'][0] if event.get('resources') else None
+
+                  if not cert_arn:
+                      print("No certificate ARN in event")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({'message': 'No certificate ARN provided'})
+                      }
+
+                  # Get certificate domain
+                  cert_domain = get_certificate_domain(cert_arn)
+                  print(f"Certificate domain: {cert_domain}")
+
+                  # Check if this is a VDI certificate we care about
+                  env_color, env_name = determine_environment(cert_domain)
+
+                  if not env_name:
+                      print(f"Certificate {cert_domain} is not a VDI certificate")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({'message': 'Not a managed VDI certificate'})
+                      }
+
+                  # Verify domain matches
+                  expected_domain = f"{env_color}.{DOMAIN_NAME}"
+                  if cert_domain != expected_domain:
+                      print(f"Domain mismatch: expected {expected_domain}, got {cert_domain}")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({'message': 'Domain mismatch'})
+                      }
+
+                  # Check certificate status
+                  cert_response = acm_client.describe_certificate(CertificateArn=cert_arn)
+                  cert_status = cert_response['Certificate']['Status']
+
+                  if cert_status != 'ISSUED':
+                      print(f"Certificate status is {cert_status}, not ISSUED")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({'message': f'Certificate not ISSUED'})
+                      }
+
+                  # Update Secrets Manager
+                  print(f"Updating secrets for {env_name} environment")
+                  result = update_secrets_for_certificate(cert_arn, env_name)
+
+                  print(f"Successfully updated secrets:")
+                  print(f"  Private Key: {result['PrivateKeySecretArn']}")
+                  print(f"  Certificate: {result['CertificateSecretArn']}")
+
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': 'Secrets updated successfully',
+                          'environment': env_name,
+                          'certificateArn': cert_arn,
+                          'secretArns': result
+                      })
+                  }
+
+              except Exception as e:
+                  error_message = f"Failed to update secrets: {str(e)}"
+                  print(error_message)
+                  raise
+
+  # CloudWatch Log Group for Lambda
+  VDICertRenewalLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${VDICertRenewalFunction}
+      RetentionInDays: 30
+
+Outputs:
+  RESEC2InstanceProfileForImageBuilderRole:
+    Description: RES EC2 Instance Profile for Image Builder
+    Value: !GetAtt RESEC2InstanceProfileForImageBuilder.Arn
+  RESInfrastructureConfig:
+    Description: RES Image Builder Infrastructure Configuration
+    Value: !Ref RESInfrastructureConfig
+  VDICertRenewalFunctionArn:
+    Description: ARN of the Lambda function that handles VDI certificate renewal
+    Value: !GetAtt VDICertRenewalFunction.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-VDICertRenewalFunctionArn
+  VDICertRenewalFunctionName:
+    Description: Name of the Lambda function for VDI certificate renewal
+    Value: !Ref VDICertRenewalFunction
